@@ -1320,7 +1320,7 @@ async fn save_config(State(st): State<Arc<GatewayState>>, Json(mut cfg): Json<Ga
     cfg.providers = old.providers.clone();
     cfg.enabled = old.enabled;
     cfg.log_limit = old.log_limit;
-    *st.config.lock().unwrap() = cfg;
+    *st.config.lock().unwrap() = cfg.clone();
     st.save();
     Json(json!({
         "ok": true,
@@ -1833,9 +1833,16 @@ pub fn start() -> Result<u16, String> {
                         };
                         if need_heal {
                             if let Some((url, ms)) = find_working_proxy().await {
-                                let mut cfg = auto_st.config.lock().unwrap();
-                                if cfg.proxy.as_deref() != Some(url.as_str()) {
-                                    cfg.proxy = Some(url.clone());
+                                let changed = {
+                                    let mut cfg = auto_st.config.lock().unwrap();
+                                    if cfg.proxy.as_deref() != Some(url.as_str()) {
+                                        cfg.proxy = Some(url.clone());
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                };
+                                if changed {
                                     auto_st.save();
                                     eprintln!("[gateway] auto-switched proxy to {url} ({ms}ms)");
                                 }
