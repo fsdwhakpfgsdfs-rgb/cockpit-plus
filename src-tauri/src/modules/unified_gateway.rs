@@ -1417,14 +1417,15 @@ fn local_listening_ports() -> Vec<u16> {
 }
 
 /// 扫描本机可用作 HTTP 代理的端口
-async fn scan_proxy() -> Response {
+/// 并发扫描本机所有监听端口，测试其作为 http/socks5 代理的可用性
+/// 返回 (扫描总数, [(端口, http可用, socks5可用, 延迟ms)])
+async fn scan_ports() -> (usize, Vec<(u16, bool, bool, u64)>) {
     let ports = local_listening_ports();
     let scanned = ports.len();
 
     let mut set = tokio::task::JoinSet::new();
     for port in ports {
         set.spawn(async move {
-            // 同一端口分别测 http 和 socks5 两种代理协议
             let mut http_ok = false;
             let mut socks_ok = false;
             let mut latency = 0u64;
@@ -1470,7 +1471,12 @@ async fn scan_proxy() -> Response {
         }
     }
     found.sort_by_key(|(_, _, _, ms)| *ms);
+    (scanned, found)
+}
 
+/// 扫描接口：返回所有可用代理端口的详细信息
+async fn scan_proxy() -> Response {
+    let (scanned, found) = scan_ports().await;
     let list: Vec<Value> = found
         .iter()
         .map(|(port, http_ok, socks_ok, ms)| {
@@ -1484,8 +1490,33 @@ async fn scan_proxy() -> Response {
             })
         })
         .collect();
-
     Json(json!({ "scanned": scanned, "found": list })).into_response()
+}
+
+/// 快速判断某个代理 URL 是否仍可用
+async fn proxy_alive(url: &str) -> bool {
+    let Ok(px) = reqwest::Proxy::all(url) else {
+        return false;
+    };
+    let Ok(client) = reqwest::Client::builder()
+        .no_proxy()
+        .proxy(px)
+        .timeout(Duration::from_millis(4000))
+        .build()
+    else {
+        return false;
+    };
+    client.get("https://api.github.com").send().await.is_ok()
+}
+
+/// 找出当前最可用的代理（优先 socks5，再按延迟），供自动跟随使用
+async fn find_working_proxy() -> Option<(String, u64)> {
+    let (_, found) = scan_ports().await;
+    let socks = found.iter().find(|(_, _, s, _)| *s);
+    let http = found.iter().find(|(_, h, _, _)| *h);
+    let pick = socks.or(http)?;
+    let scheme = if pick.2 { "socks5" } else { "http" };
+    Some((format!("{scheme}://127.0.0.1:{}", pick.0), pick.3))
 }
 
 
@@ -1789,6 +1820,31 @@ pub fn start() -> Result<u16, String> {
             };
             println!("[gateway] listening on http://{addr}");
             let app = build_router(listen_st.clone());
+            
+            // 自动跟随代理端口：启动后先查一次，此后每 5 分钟查一次；代理失效则自动扫描并切换
+            {
+                let auto_st = listen_st.clone();
+                tokio::spawn(async move {
+                    loop {
+                        let current = auto_st.config.lock().unwrap().proxy.clone();
+                        let need_heal = match current.as_deref() {
+                            Some(p) if !p.trim().is_empty() => !proxy_alive(p.trim()).await,
+                            _ => true,
+                        };
+                        if need_heal {
+                            if let Some((url, ms)) = find_working_proxy().await {
+                                let mut cfg = auto_st.config.lock().unwrap();
+                                if cfg.proxy.as_deref() != Some(url.as_str()) {
+                                    cfg.proxy = Some(url.clone());
+                                    auto_st.save();
+                                    eprintln!("[gateway] auto-switched proxy to {url} ({ms}ms)");
+                                }
+                            }
+                        }
+                        tokio::time::sleep(Duration::from_secs(300)).await;
+                    }
+                });
+            }
             if let Err(e) = axum::serve(listener, app).await {
                 eprintln!("[gateway] serve error: {e}");
             }
