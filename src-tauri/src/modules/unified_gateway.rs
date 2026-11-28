@@ -1312,10 +1312,15 @@ async fn get_config(State(st): State<Arc<GatewayState>>) -> Response {
 }
 
 /// 修复 3：改端口后明确告知需要重启应用
-async fn save_config(State(st): State<Arc<GatewayState>>, Json(cfg): Json<GatewayConfig>) -> Response {
-    let old_port = st.config.lock().unwrap().port;
-    let restart_required = old_port != cfg.port;
-    *st.config.lock().unwrap() = cfg.clone();
+async fn save_config(State(st): State<Arc<GatewayState>>, Json(mut cfg): Json<GatewayConfig>) -> Response {
+    let old = st.config.lock().unwrap().clone();
+    let restart_required = old.port != cfg.port;
+    // 配置弹窗不管理密钥/供应商/开关/日志上限，保留旧值，避免前端发空值把密钥清空
+    cfg.keys = old.keys.clone();
+    cfg.providers = old.providers.clone();
+    cfg.enabled = old.enabled;
+    cfg.log_limit = old.log_limit;
+    *st.config.lock().unwrap() = cfg;
     st.save();
     Json(json!({
         "ok": true,
